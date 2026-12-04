@@ -1,0 +1,1725 @@
+From 08af81a659598e25b601ae8719bdab378de8745c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arda=20Ye=C5=9Fil?= <aryesil04@gmail.com>
+Date: Fri, 4 Dec 2026 15:02:05 +0300
+Subject: [PATCH] AP_GPS: add Quectel LG290P GNSS driver
+
+---
+ Tools/scripts/build_options.py              |   1 +
+ libraries/AP_GPS/AP_GPS.cpp                 |  25 +-
+ libraries/AP_GPS/AP_GPS.h                   |   8 +-
+ libraries/AP_GPS/AP_GPS_Params.cpp          |   2 +-
+ libraries/AP_GPS/AP_GPS_QUECTEL.cpp         | 802 ++++++++++++++++++++
+ libraries/AP_GPS/AP_GPS_QUECTEL.h           | 203 +++++
+ libraries/AP_GPS/AP_GPS_config.h            |   4 +
+ libraries/AP_GPS/GPS_detect_state.h         |   8 +
+ libraries/AP_GPS/tests/test_gps_quectel.cpp | 486 ++++++++++++
+ libraries/AP_HAL/UARTDriver.h               |   8 +-
+ 10 files changed, 1540 insertions(+), 7 deletions(-)
+ create mode 100644 libraries/AP_GPS/AP_GPS_QUECTEL.cpp
+ create mode 100644 libraries/AP_GPS/AP_GPS_QUECTEL.h
+ create mode 100644 libraries/AP_GPS/tests/test_gps_quectel.cpp
+
+diff --git a/Tools/scripts/build_options.py b/Tools/scripts/build_options.py
+index 0b4bcb0f4b..6bc4d4181c 100644
+--- a/Tools/scripts/build_options.py
++++ b/Tools/scripts/build_options.py
+@@ -462,6 +462,7 @@ BUILD_OPTIONS = [
+     Feature('GPS Drivers', 'GSOF', 'AP_GPS_GSOF_ENABLED', 'Enable GSOF GPS', 0, None),
+     Feature('GPS Drivers', 'NMEA_GPS', 'AP_GPS_NMEA_ENABLED', 'Enable NMEA GPS', 0, None),
+     Feature('GPS Drivers', 'NMEA_UNICORE', 'AP_GPS_NMEA_UNICORE_ENABLED', 'Enable NMEA Unicore GPS', 0, "NMEA_GPS"),
++    Feature('GPS Drivers', 'QUECTEL', 'AP_GPS_QUECTEL_ENABLED', 'Enable Quectel LG290P GPS', 0, None),
+     Feature('GPS Drivers', 'MAV', 'AP_GPS_MAV_ENABLED', 'Enable MAVLink GPS', 0, None),
+     Feature('GPS Drivers', 'NOVA', 'AP_GPS_NOVA_ENABLED', 'Enable NOVA GPS', 0, None),
+     Feature('GPS Drivers', 'SBF', 'AP_GPS_SBF_ENABLED', 'Enable SBF GPS', 0, None),
+diff --git a/libraries/AP_GPS/AP_GPS.cpp b/libraries/AP_GPS/AP_GPS.cpp
+index f5e50a2ac1..beedb7f5fa 100644
+--- a/libraries/AP_GPS/AP_GPS.cpp
++++ b/libraries/AP_GPS/AP_GPS.cpp
+@@ -33,6 +33,7 @@
+ #include "AP_GPS_ERB.h"
+ #include "AP_GPS_GSOF.h"
+ #include "AP_GPS_NMEA.h"
++#include "AP_GPS_QUECTEL.h"
+ #include "AP_GPS_SBF.h"
+ #include "AP_GPS_SBP.h"
+ #include "AP_GPS_SBP2.h"
+@@ -89,6 +90,9 @@ const char AP_GPS::_initialisation_blob[] =
+ #endif
+ #if AP_GPS_NMEA_UNICORE_ENABLED
+     NMEA_UNICORE_SETUP
++#endif
++#if AP_GPS_QUECTEL_ENABLED
++    QUECTEL_DETECT_SETUP
+ #endif
+     ""   // to compile we need *some_initialiser if all backends compiled out
+     ;
+@@ -245,7 +249,7 @@ const AP_Param::GroupInfo AP_GPS::var_info[] = {
+     // @Param: _DRV_OPTIONS
+     // @DisplayName: driver options
+     // @Description: Additional backend specific options
+-    // @Bitmask: 0:Use UART2 for moving baseline on ublox,1:Use base station for GPS yaw on SBF,2:Use baudrate 115200 on ublox,3:Use dedicated CAN port b/w GPSes for moving baseline,4:Use ellipsoid height instead of AMSL, 5:Override GPS satellite health of L5 band from L1 health, 6:Enable RTCM full parse even for a single channel, 7:Disable automatic full RTCM parsing when RTCM seen on more than one channel, 8:Force UBlox Config Get/Set for configuration then automatic configuration for Serial GPSes only
++    // @Bitmask: 0:Use UART2 for moving baseline on ublox,1:Use base station for GPS yaw on SBF,2:Use baudrate 115200 on ublox,3:Use dedicated CAN port b/w GPSes for moving baseline,4:Use ellipsoid height instead of AMSL, 5:Override GPS satellite health of L5 band from L1 health, 6:Enable RTCM full parse even for a single channel, 7:Disable automatic full RTCM parsing when RTCM seen on more than one channel, 8:Force UBlox Config Get/Set for configuration then automatic configuration for Serial GPSes only, 9:Enable PPS output on Quectel LG290P
+     // @User: Advanced
+     AP_GROUPINFO("_DRV_OPTIONS", 22, AP_GPS, _driver_options, 0),
+ 
+@@ -720,6 +724,10 @@ AP_GPS_Backend *AP_GPS::_detect_instance(const uint8_t instance)
+         if (type == GPS_TYPE_UBLOX_RTK_BASE) {
+             rx_size = 2048;
+         }
++        if (type == GPS_TYPE_QUECTEL_LG290P) {
++            rx_size = 2048;
++            tx_size = 2048;
++        }
+         port->begin(dstate->probe_baud, rx_size, tx_size);
+         port->set_flow_control(AP_HAL::UARTDriver::FLOW_CONTROL_DISABLE);
+         dstate->last_baud_change_ms = now;
+@@ -813,6 +821,21 @@ AP_GPS_Backend *AP_GPS::_detect_instance(const uint8_t instance)
+             return NEW_NOTHROW AP_GPS_ERB(*this, params[instance], state[instance], port);
+         }
+ #endif // AP_GPS_ERB_ENABLED
++#if AP_GPS_QUECTEL_ENABLED
++        if ((type == GPS_TYPE_AUTO ||
++             type == GPS_TYPE_QUECTEL_LG290P) &&
++            AP_GPS_QUECTEL::_detect(dstate->quectel_detect_state, data)) {
++            return NEW_NOTHROW AP_GPS_QUECTEL(*this, params[instance], state[instance], port);
++        }
++#if AP_GPS_NMEA_ENABLED
++        if (type == GPS_TYPE_QUECTEL_LG290P &&
++            AP_GPS_NMEA::_detect(dstate->nmea_detect_state, data)) {
++            // explicitly selected, so any NMEA stream will do: the
++            // driver identifies and configures the receiver itself
++            return NEW_NOTHROW AP_GPS_QUECTEL(*this, params[instance], state[instance], port);
++        }
++#endif
++#endif // AP_GPS_QUECTEL_ENABLED
+ #if AP_GPS_NMEA_ENABLED
+         if ((type == GPS_TYPE_NMEA ||
+                     type == GPS_TYPE_HEMI ||
+diff --git a/libraries/AP_GPS/AP_GPS.h b/libraries/AP_GPS/AP_GPS.h
+index e8aab3a094..1624bfd0c4 100644
+--- a/libraries/AP_GPS/AP_GPS.h
++++ b/libraries/AP_GPS/AP_GPS.h
+@@ -55,6 +55,7 @@ class AP_GPS
+     friend class AP_GPS_MSP;
+     friend class AP_GPS_ExternalAHRS;
+     friend class AP_GPS_NMEA;
++    friend class AP_GPS_QUECTEL;
+     friend class AP_GPS_NOVA;
+     friend class AP_GPS_PX4;
+     friend class AP_GPS_SBF;
+@@ -109,6 +110,7 @@ public:
+         GPS_TYPE_UNICORE_NMEA = 24,
+         GPS_TYPE_UNICORE_MOVINGBASE_NMEA = 25,
+         GPS_TYPE_SBF_DUAL_ANTENNA = 26,
++        GPS_TYPE_QUECTEL_LG290P = 27,
+ #if AP_SIM_GPS_ENABLED
+         GPS_TYPE_SITL = 100,
+ #endif
+@@ -632,7 +634,8 @@ protected:
+         GPSL5HealthOverride = (1U << 5),
+         AlwaysRTCMDecode = (1U << 6),
+         DisableRTCMDecode = (1U << 7),
+-        ForceUBXConfigV2 = (1U << 8U)
++        ForceUBXConfigV2 = (1U << 8U),
++        QuectelEnablePPS = (1U << 9U)
+     };
+ 
+     // check if an option is set
+@@ -693,6 +696,9 @@ private:
+ #if AP_GPS_SIRF_ENABLED
+         struct SIRF_detect_state sirf_detect_state;
+ #endif
++#if AP_GPS_QUECTEL_ENABLED
++        struct QUECTEL_detect_state quectel_detect_state;
++#endif
+ #if AP_GPS_NMEA_ENABLED
+         struct NMEA_detect_state nmea_detect_state;
+ #endif
+diff --git a/libraries/AP_GPS/AP_GPS_Params.cpp b/libraries/AP_GPS/AP_GPS_Params.cpp
+index 377aa92f62..d348ad0de7 100644
+--- a/libraries/AP_GPS/AP_GPS_Params.cpp
++++ b/libraries/AP_GPS/AP_GPS_Params.cpp
+@@ -25,7 +25,7 @@ const AP_Param::GroupInfo AP_GPS::Params::var_info[] = {
+     // @Param: TYPE
+     // @DisplayName: GPS type
+     // @Description: GPS type
+-    // @Values: 0:None,1:AUTO,2:uBlox,5:NMEA,6:SiRF,7:HIL,8:SwiftNav,9:DroneCAN,10:Septentrio(SBF),11:Trimble(GSOF),13:ERB,14:MAVLink,15:NOVA,16:HemisphereNMEA,17:uBlox-MovingBaseline-Base,18:uBlox-MovingBaseline-Rover,19:MSP,20:AllyStar,21:ExternalAHRS,22:DroneCAN-MovingBaseline-Base,23:DroneCAN-MovingBaseline-Rover,24:UnicoreNMEA,25:UnicoreMovingBaselineNMEA,26:Septentrio-DualAntenna(SBF)
++    // @Values: 0:None,1:AUTO,2:uBlox,5:NMEA,6:SiRF,7:HIL,8:SwiftNav,9:DroneCAN,10:Septentrio(SBF),11:Trimble(GSOF),13:ERB,14:MAVLink,15:NOVA,16:HemisphereNMEA,17:uBlox-MovingBaseline-Base,18:uBlox-MovingBaseline-Rover,19:MSP,20:AllyStar,21:ExternalAHRS,22:DroneCAN-MovingBaseline-Base,23:DroneCAN-MovingBaseline-Rover,24:UnicoreNMEA,25:UnicoreMovingBaselineNMEA,26:Septentrio-DualAntenna(SBF),27:QuectelLG290P
+     // @RebootRequired: True
+     // @User: Advanced
+     AP_GROUPINFO_FLAGS("TYPE",    1, AP_GPS::Params, type, 0, AP_PARAM_FLAG_ENABLE),
+diff --git a/libraries/AP_GPS/AP_GPS_QUECTEL.cpp b/libraries/AP_GPS/AP_GPS_QUECTEL.cpp
+new file mode 100644
+index 0000000000..00a645387b
+--- /dev/null
++++ b/libraries/AP_GPS/AP_GPS_QUECTEL.cpp
+@@ -0,0 +1,802 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++  Quectel LG290P (03) GNSS driver. See AP_GPS_QUECTEL.h
++ */
++
++#include "AP_GPS_config.h"
++
++#if AP_GPS_QUECTEL_ENABLED
++
++#include "AP_GPS_QUECTEL.h"
++#include <AP_Common/AP_Common.h>
++#include <AP_HAL/AP_HAL.h>
++#include <GCS_MAVLink/GCS.h>
++#include <AP_Logger/AP_Logger.h>
++
++#include <ctype.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++
++extern const AP_HAL::HAL& hal;
++
++// status text for the ground station. Skipped when no GCS is running,
++// which is the case in the unit tests
++#if HAL_GCS_ENABLED && !defined(HAL_BUILD_AP_PERIPH)
++#define QUECTEL_TEXT(severity, format, args...) do { if (GCS::get_singleton() != nullptr) { GCS_SEND_TEXT(severity, format, ##args); } } while (0)
++#else
++#define QUECTEL_TEXT(severity, format, args...) GCS_SEND_TEXT(severity, format, ##args)
++#endif
++
++// how long to wait for the matching GGA before committing a PVT alone
++#define QUECTEL_GGA_WAIT_MS 100
++
++// time the receiver needs to come back after $PQTMSRR
++#define QUECTEL_RESET_HOLDOFF_MS 3000
++
++// a PVT older than this marks the receiver as unhealthy
++#define QUECTEL_HEALTH_TIMEOUT_MS 2000
++
++AP_GPS_QUECTEL::AP_GPS_QUECTEL(AP_GPS &_gps, AP_GPS::Params &_params, AP_GPS::GPS_State &_state, AP_HAL::UARTDriver *_port) :
++    AP_GPS_Backend(_gps, _params, _state, _port)
++{
++    // this receiver reports vertical velocity and accuracy
++    state.have_vertical_velocity = true;
++    // the very first thing the module needs is its version
++    config.step = 0;
++}
++
++/*
++  detect a LG290P. The receiver answers $PQTMVERNO with
++  $PQTMVERNO,LG290P03AANR01A03S,... and announces itself at boot with
++  $PQTMVER,1,MODULE,LG290P03AANR01A03S,...
++ */
++bool AP_GPS_QUECTEL::_detect(struct QUECTEL_detect_state &state, uint8_t data)
++{
++    static const char reply[]   = "PQTMVERNO,LG290P";
++    static const char startup[] = "PQTMVER,1,MODULE,LG290P";
++
++    if (data == '$') {
++        state.len = 0;
++        state.active = true;
++        return false;
++    }
++    if (!state.active) {
++        return false;
++    }
++    if (data == '\r' || data == '\n' || data == '*') {
++        state.active = false;
++        return false;
++    }
++    if (state.len >= sizeof(state.buf)) {
++        state.active = false;
++        return false;
++    }
++    state.buf[state.len++] = char(data);
++
++    if (state.len == sizeof(reply)-1 && memcmp(state.buf, reply, state.len) == 0) {
++        state.active = false;
++        return true;
++    }
++    if (state.len == sizeof(startup)-1 && memcmp(state.buf, startup, state.len) == 0) {
++        state.active = false;
++        return true;
++    }
++    return false;
++}
++
++/*
++  configuration command for a step of the start up sequence. Every
++  command is applied to the port we are connected to and is not saved
++  to flash: it is re-sent at each boot, so a receiver is never left
++  in a state the autopilot does not know about.
++ */
++const char *AP_GPS_QUECTEL::config_command(uint8_t step, char *buf, uint8_t buflen, uint16_t rate_ms, bool pps_enable)
++{
++    switch (step) {
++    case 0:
++        return "PQTMVERNO";
++    case 1:
++        return "PQTMCFGRCVRMODE,R";
++    case 2:
++        // match GPS_RATE_MS, whose own range is 50-200ms (5-20Hz,
++        // the range AP_GPS health & itow timing track)
++        snprintf(buf, buflen, "PQTMCFGFIXRATE,W,%u", unsigned(constrain_int32(rate_ms, 50, 1000)));
++        return buf;
++    case 3:
++        return "PQTMCFGMSGRATE,W,GGA,1";
++    case 4:
++        return "PQTMCFGMSGRATE,W,PQTMPVT,1,1";
++    case 5:
++        return "PQTMCFGMSGRATE,W,PQTMEPE,1,2";
++    case 6:
++        return "PQTMCFGMSGRATE,W,RMC,0";
++    case 7:
++        return "PQTMCFGMSGRATE,W,VTG,0";
++    case 8:
++        return "PQTMCFGMSGRATE,W,GSA,0";
++    case 9:
++        return "PQTMCFGMSGRATE,W,GSV,0";
++    case 10:
++        return "PQTMCFGMSGRATE,W,GLL,0";
++    case 11:
++        // differential mode auto (use RTCM3 corrections when present),
++        // absolute mode (ensure absolute position accuracy)
++        return "PQTMCFGRTK,W,1,1";
++    case 12:
++        // speed accuracy, used for state.speed_accuracy (<MsgVer>=1 required)
++        return "PQTMCFGMSGRATE,W,PQTMVEL,1,1";
++    case 13:
++        // PPS is a hardware pin, not something read back over the
++        // UART: this only tells the receiver whether to drive it
++        return pps_enable ? "PQTMCFGPPS,W,1,1,100,1,1,0" : "PQTMCFGPPS,W,1,0";
++    }
++    return nullptr;
++}
++
++/*
++  queue a command with the NMEA framing and checksum
++ */
++bool AP_GPS_QUECTEL::send_command(const char *cmd)
++{
++    uint8_t ck = 0;
++    for (const char *p = cmd; *p; p++) {
++        ck ^= uint8_t(*p);
++    }
++    char out[80];
++    const int n = snprintf(out, sizeof(out), "$%s*%02X\r\n", cmd, unsigned(ck));
++    if (n <= 0 || n >= int(sizeof(out)) || tx_buf.space() < uint32_t(n)) {
++        return false;
++    }
++    tx_buf.write((const uint8_t *)out, n);
++    return true;
++}
++
++void AP_GPS_QUECTEL::flush_tx()
++{
++    if (port == nullptr) {
++        return;
++    }
++    uint32_t avail;
++    const uint8_t *p = tx_buf.readptr(avail);
++    while (p != nullptr && avail > 0) {
++        const uint32_t space = port->txspace();
++        if (space == 0) {
++            return;
++        }
++        const uint32_t n = port->write(p, MIN(avail, space));
++        if (n == 0) {
++            return;
++        }
++        tx_buf.advance(n);
++        p = tx_buf.readptr(avail);
++    }
++}
++
++/*
++  RTCM3 data from the autopilot. It is queued as a whole or dropped
++  as a whole: a fragment of a frame would only make the receiver
++  discard the frame anyway, and must never be followed by a command.
++ */
++void AP_GPS_QUECTEL::inject_data(const uint8_t *data, uint16_t len)
++{
++    if (port == nullptr || len == 0) {
++        return;
++    }
++    if (tx_buf.get_size() == 0) {
++        // no queue memory, fall back to a direct write
++        AP_GPS_Backend::inject_data(data, len);
++        return;
++    }
++    if (tx_buf.space() >= len) {
++        tx_buf.write(data, len);
++    }
++    flush_tx();
++}
++
++void AP_GPS_QUECTEL::update_config()
++{
++    if (gps._auto_config == AP_GPS::GPS_AUTO_CONFIG_DISABLE || config.step >= config_step_count) {
++        return;
++    }
++    const uint32_t now = AP_HAL::millis();
++    if (now < config.resume_ms) {
++        return;
++    }
++
++    // commands to switch the receiver back to rover mode (mode 1) if it
++    // was previously saved in base mode
++    static const char *const switch_cmds[] = {
++        "PQTMCFGRCVRMODE,W,1",
++        "PQTMSAVEPAR",
++        "PQTMSRR",
++    };
++
++    char buf[40];
++    const char *cmd;
++    if (switch_step != 0) {
++        cmd = switch_cmds[switch_step-1];
++    } else {
++        const uint16_t rate_ms = (params.rate_ms > 0)
++            ? uint16_t(constrain_int32(params.rate_ms, 50, 200))
++            : gps.get_rate_ms(state.instance);
++        cmd = config_command(config.step, buf, sizeof(buf), rate_ms,
++                             option_set(AP_GPS::DriverOptions::QuectelEnablePPS));
++    }
++    if (cmd == nullptr) {
++        config.step = config_step_count;
++        return;
++    }
++
++    if (!config.sent) {
++        if (!send_command(cmd)) {
++            return;
++        }
++        config.sent = true;
++        config.sent_ms = now;
++        config.tries++;
++        // replies are named after the command, up to the first comma
++        const char *comma = strchr(cmd, ',');
++        const size_t n = comma ? size_t(comma - cmd) : strlen(cmd);
++        memset(config.pending, 0, sizeof(config.pending));
++        strncpy(config.pending, cmd, MIN(n, sizeof(config.pending)-1));
++
++        if (switch_step == 3) {
++            // $PQTMSRR is not answered: the receiver reboots. Start again
++            // once it is back.
++            switch_step = 0;
++            config.step = 0;
++            config.tries = 0;
++            config.sent = false;
++            config.resume_ms = now + QUECTEL_RESET_HOLDOFF_MS;
++            rcvr_mode = 1;
++        }
++        return;
++    }
++
++    if (now - config.sent_ms > CONFIG_TIMEOUT_MS) {
++        config.sent = false;
++        if (config.tries >= CONFIG_MAX_TRIES) {
++            config_reply(false);
++        }
++    }
++}
++
++/*
++  a reply to the command in flight has arrived (ok), or we gave up (!ok)
++ */
++void AP_GPS_QUECTEL::config_reply(bool ok)
++{
++    if (!ok) {
++        config.failures++;
++    }
++    config.sent = false;
++    config.tries = 0;
++    config.pending[0] = 0;
++    if (switch_step != 0) {
++        if (switch_step < 3) {
++            switch_step++;
++        }
++        return;
++    }
++    config.step++;
++    if (config.step >= config_step_count) {
++        QUECTEL_TEXT(MAV_SEVERITY_INFO, "GPS %u: %s configured%s",
++                      unsigned(state.instance+1), name(),
++                      config.failures ? " with errors" : "");
++    }
++}
++
++void AP_GPS_QUECTEL::handle_command_reply(char *f[], uint8_t n)
++{
++    if (config.pending[0] == 0 || strcmp(f[0], config.pending) != 0 || n < 2) {
++        return;
++    }
++    const bool error = strcmp(f[1], "ERROR") == 0;
++
++    if (strcmp(f[0], "PQTMVERNO") == 0) {
++        // $PQTMVERNO,<VerStr>,<BuildDate>,<BuildTime>
++        if (!error && n >= 3) {
++            memset(fw_version, 0, sizeof(fw_version));
++            memset(fw_date, 0, sizeof(fw_date));
++            strncpy(fw_version, f[1], sizeof(fw_version)-1);
++            strncpy(fw_date, f[2], sizeof(fw_date)-1);
++            have_version = true;
++        }
++        config_reply(!error);
++        return;
++    }
++
++    if (error) {
++        config_reply(false);
++        return;
++    }
++    if (strcmp(f[0], "PQTMCFGRCVRMODE") == 0 && n >= 3 && config.step == 1 && switch_step == 0) {
++        // $PQTMCFGRCVRMODE,OK,<Mode>
++        rcvr_mode = uint8_t(atoi(f[2]));
++        if (rcvr_mode != 1) {
++            QUECTEL_TEXT(MAV_SEVERITY_WARNING, "GPS %u: LG290P switching to rover mode",
++                          unsigned(state.instance+1));
++            config.sent = false;
++            config.tries = 0;
++            config.pending[0] = 0;
++            switch_step = 1;
++            return;
++        }
++    }
++    config_reply(strcmp(f[1], "OK") == 0);
++}
++
++/*
++  $PQTMVER,1,MODULE,<VerStr>,<BuildDate>,<BuildTime> sent at power up
++ */
++void AP_GPS_QUECTEL::handle_version(char *f[], uint8_t n)
++{
++    if (n >= 5) {
++        memset(fw_version, 0, sizeof(fw_version));
++        memset(fw_date, 0, sizeof(fw_date));
++        strncpy(fw_version, f[3], sizeof(fw_version)-1);
++        strncpy(fw_date, f[4], sizeof(fw_date)-1);
++        have_version = true;
++    }
++    // the receiver rebooted, so anything we configured is gone
++    if (gps._auto_config != AP_GPS::GPS_AUTO_CONFIG_DISABLE && config.step >= config_step_count) {
++        config.step = 0;
++        config.tries = 0;
++        config.sent = false;
++        config.failures = 0;
++    }
++}
++
++/*
++  $PQTMEPE,2,<North>,<East>,<Down>,<2D>,<3D>
++ */
++void AP_GPS_QUECTEL::handle_epe(char *f[], uint8_t n)
++{
++    float e2d, down;
++    if (n < 7 || !parse_float(f[5], e2d) || !parse_float(f[4], down)) {
++        return;
++    }
++    epe.horizontal = e2d;
++    epe.vertical = fabsf(down);
++    epe.last_ms = AP_HAL::millis();
++    epe.valid = true;
++}
++
++/*
++  $PQTMVEL,<MsgVer>,<Time>,<VelN>,<VelE>,<VelD>,<GrdSpd>,<Spd>,<Heading>,
++           <GrdSpdAcc>,<SpdAcc>,<HeadingAcc>
++  PVT has speed and heading but no accuracy for either; this is the
++  only sentence that gives state.speed_accuracy a real value.
++ */
++void AP_GPS_QUECTEL::handle_vel(char *f[], uint8_t n)
++{
++    float spd_acc;
++    if (n < 11 || !parse_float(f[10], spd_acc)) {
++        return;
++    }
++    vel.speed_acc = spd_acc;
++    vel.last_ms = AP_HAL::millis();
++    vel.valid = true;
++}
++
++/*
++  $PQTMPVT,<MsgVer>,<TOW>,<Date>,<Time>,<Res>,<FixType>,<NumSV>,<LeapS>,
++           <Lat>,<Lon>,<Alt>,<Sep>,<VelN>,<VelE>,<VelD>,<Spd>,<Heading>,
++           <HDOP>,<PDOP>
++ */
++bool AP_GPS_QUECTEL::handle_pvt(char *f[], uint8_t n, uint16_t sentence_len)
++{
++    if (n < 20 || atoi(f[1]) != 1) {
++        return false;
++    }
++    bool ret = false;
++    if (pvt.valid) {
++        // the GGA for the previous epoch never arrived
++        ret = commit_epoch(false);
++    }
++    pvt = decltype(pvt){};
++    pvt.length = sentence_len;
++
++    int32_t tow, date, time_ms, fix, nsv;
++    if (!parse_scaled(f[2], 0, tow) || !parse_scaled(f[3], 0, date) ||
++        !parse_scaled(f[4], 3, time_ms) || !parse_scaled(f[6], 0, fix)) {
++        return ret;
++    }
++    pvt.tow_ms = tow;
++    pvt.time_ms = time_ms;
++    pvt.fix_type = fix;
++    // YYYYMMDD -> DDMMYY
++    pvt.date_ddmmyy = uint32_t(date % 100) * 10000U + uint32_t((date / 100) % 100) * 100U + uint32_t((date / 10000) % 100);
++    pvt.num_sv = parse_scaled(f[7], 0, nsv) ? nsv : 0;
++
++    pvt.have_pos = parse_scaled(f[9], 7, pvt.lat) && parse_scaled(f[10], 7, pvt.lng) && parse_scaled(f[11], 2, pvt.alt_cm);
++    pvt.have_sep = parse_float(f[12], pvt.sep_m);
++
++    float vn, ve, vd;
++    if (parse_float(f[13], vn) && parse_float(f[14], ve) && parse_float(f[15], vd)) {
++        pvt.vel_ned = Vector3f(vn, ve, vd);
++        pvt.have_vel = true;
++    }
++
++    float hdop = 99.99f, pdop = 99.99f;
++    IGNORE_RETURN(parse_float(f[18], hdop));
++    IGNORE_RETURN(parse_float(f[19], pdop));
++    pvt.hdop_cm = uint16_t(constrain_float(roundf(hdop * 100.0f), 0, 9999));
++    pvt.vdop_cm = pdop >= hdop && pdop < 99.0f ? uint16_t(constrain_float(roundf(sqrtf(pdop*pdop - hdop*hdop) * 100.0f), 0, 9999)) : 9999;
++
++    pvt.arrival_ms = AP_HAL::millis();
++    pvt.valid = true;
++    last_pvt_ms = pvt.arrival_ms;
++
++    if (gga.valid && gga.time_ms == pvt.time_ms) {
++        return commit_epoch(true) || ret;
++    }
++    return ret;
++}
++
++/*
++  GGA provides the quality indicator (RTK fix/float/DGPS) and
++  differential correction age:
++  $--GGA,<UTC>,<Lat>,<N/S>,<Lon>,<E/W>,<Quality>,<NumSatUsed>,<HDOP>,
++         <Alt>,M,<Sep>,M,<DiffAge>,<DiffStation>
++ */
++bool AP_GPS_QUECTEL::handle_gga(char *f[], uint8_t n)
++{
++    int32_t time_ms, quality;
++    if (n < 7 || !parse_scaled(f[1], 3, time_ms) || !parse_scaled(f[6], 0, quality)) {
++        return false;
++    }
++    gga.time_ms = time_ms;
++    gga.quality = quality;
++    gga.have_diff_age = (n >= 14) && parse_float(f[13], gga.diff_age_s) && gga.diff_age_s >= 0.0f;
++    gga.valid = true;
++    if (pvt.valid && pvt.time_ms == time_ms) {
++        return commit_epoch(true);
++    }
++    return false;
++}
++
++AP_GPS::GPS_Status AP_GPS_QUECTEL::status_from(uint8_t fix_type, bool have_quality, uint8_t quality)
++{
++    if (fix_type < 2) {
++        return AP_GPS::NO_FIX;
++    }
++    const bool fix3d = fix_type >= 3;
++    if (!have_quality) {
++        return fix3d ? AP_GPS::GPS_OK_FIX_3D : AP_GPS::GPS_OK_FIX_2D;
++    }
++    switch (quality) {
++    case 0:
++    case 6:
++        return AP_GPS::NO_FIX;
++    case 2:
++        return fix3d ? AP_GPS::GPS_OK_FIX_3D_DGPS : AP_GPS::GPS_OK_FIX_2D;
++    case 4:
++        return fix3d ? AP_GPS::GPS_OK_FIX_3D_RTK_FIXED : AP_GPS::GPS_OK_FIX_2D;
++    case 5:
++        return fix3d ? AP_GPS::GPS_OK_FIX_3D_RTK_FLOAT : AP_GPS::GPS_OK_FIX_2D;
++    default:
++        return fix3d ? AP_GPS::GPS_OK_FIX_3D : AP_GPS::GPS_OK_FIX_2D;
++    }
++}
++
++/*
++  move the epoch we have assembled into the frontend state
++ */
++bool AP_GPS_QUECTEL::commit_epoch(bool have_quality)
++{
++    if (!pvt.valid) {
++        return false;
++    }
++    pvt.valid = false;
++    const uint32_t now = AP_HAL::millis();
++    const bool quality_ok = have_quality && gga.valid && gga.time_ms == pvt.time_ms;
++    gga.valid = false;
++
++    state.status = status_from(pvt.fix_type, quality_ok, gga.quality);
++    state.num_sats = pvt.num_sv;
++    state.hdop = pvt.hdop_cm;
++    state.vdop = pvt.vdop_cm;
++
++    if (state.status >= AP_GPS::GPS_OK_FIX_2D && pvt.have_pos) {
++        state.location.lat = pvt.lat;
++        state.location.lng = pvt.lng;
++        if (pvt.have_sep) {
++            // ArduPilot's undulation is MSL minus ellipsoid height,
++            // the receiver reports the geoid height above the ellipsoid
++            state.undulation = -pvt.sep_m;
++            state.have_undulation = true;
++        }
++        set_alt_amsl_cm(state, pvt.alt_cm);
++        make_gps_time(pvt.date_ddmmyy, pvt.time_ms);
++        state.time_week_ms = pvt.tow_ms;
++    }
++
++    if (state.status >= AP_GPS::GPS_OK_FIX_3D && pvt.have_vel) {
++        state.velocity = pvt.vel_ned;
++        state.have_vertical_velocity = true;
++        velocity_to_speed_course(state);
++    } else {
++        state.velocity.zero();
++        state.ground_speed = 0;
++        state.have_vertical_velocity = false;
++    }
++
++    if (state.status >= AP_GPS::GPS_OK_FIX_2D) {
++        const bool vel_ok = vel.valid && now - vel.last_ms < 1000;
++        state.have_speed_accuracy = vel_ok;
++        if (vel_ok) {
++            state.speed_accuracy = vel.speed_acc;
++        }
++        const bool epe_ok = epe.valid && now - epe.last_ms < 1000;
++        state.have_horizontal_accuracy = epe_ok;
++        state.have_vertical_accuracy = epe_ok;
++        if (epe_ok) {
++            state.horizontal_accuracy = epe.horizontal;
++            state.vertical_accuracy = epe.vertical;
++        }
++        if (quality_ok && gga.have_diff_age && state.status >= AP_GPS::GPS_OK_FIX_3D_DGPS) {
++            state.rtk_age_ms = uint32_t(constrain_float(roundf(gga.diff_age_s * 1000.0f), 0.0f, float(UINT32_MAX - 1U)));
++        } else {
++            state.rtk_age_ms = 0;
++        }
++    } else {
++        state.have_speed_accuracy = false;
++        state.have_horizontal_accuracy = false;
++        state.have_vertical_accuracy = false;
++        state.rtk_age_ms = 0;
++    }
++
++    state.last_gps_time_ms = now;
++    if (pvt.tow_ms != _last_itow_ms) {
++        check_new_itow(pvt.tow_ms, pvt.length);
++    } else {
++        set_uart_timestamp(pvt.length);
++    }
++    return true;
++}
++
++/*
++  process one complete, checksum-verified sentence. s has no leading $
++  and no checksum, len is the number of characters in it
++ */
++bool AP_GPS_QUECTEL::handle_sentence(char *s, uint16_t len)
++{
++    char *f[MAX_FIELDS];
++    uint8_t n = 0;
++    f[n++] = s;
++    for (char *p = s; *p && n < MAX_FIELDS; p++) {
++        if (*p == ',') {
++            *p = 0;
++            f[n++] = p + 1;
++        }
++    }
++    const char *name = f[0];
++    const uint16_t sentence_len = len + 6; // $, *, checksum and line ending
++
++    if (strcmp(name, "PQTMPVT") == 0) {
++        return handle_pvt(f, n, sentence_len);
++    }
++    if (strcmp(name, "PQTMEPE") == 0) {
++        handle_epe(f, n);
++        return false;
++    }
++    if (strcmp(name, "PQTMVEL") == 0) {
++        handle_vel(f, n);
++        return false;
++    }
++    if (strlen(name) == 5 && name[0] == 'G' && strcmp(name+2, "GGA") == 0) {
++        return handle_gga(f, n);
++    }
++    if (strcmp(name, "PQTMVER") == 0) {
++        handle_version(f, n);
++        return false;
++    }
++    if (strncmp(name, "PQTM", 4) == 0) {
++        handle_command_reply(f, n);
++    }
++    return false;
++}
++
++bool AP_GPS_QUECTEL::parse_byte(uint8_t c)
++{
++    if (c == '$') {
++        in_line = true;
++        line_len = 0;
++        ck_calc = 0;
++        in_checksum = false;
++        ck_digits = 0;
++        ck_recv = 0;
++        return false;
++    }
++    if (!in_line) {
++        return false;
++    }
++    if (in_checksum) {
++        if (!isxdigit(c)) {
++            in_line = false;
++            return false;
++        }
++        const uint8_t v = isdigit(c) ? c - '0' : (toupper(c) - 'A' + 10);
++        ck_recv = (ck_recv << 4) | v;
++        if (++ck_digits == 2) {
++            in_line = false;
++            if (ck_recv == ck_calc) {
++                line[line_len] = 0;
++                return handle_sentence(line, line_len);
++            }
++        }
++        return false;
++    }
++    if (c == '*') {
++        in_checksum = true;
++        return false;
++    }
++    if (c == '\r' || c == '\n' || line_len >= LINE_LEN - 1) {
++        in_line = false;
++        return false;
++    }
++    line[line_len++] = char(c);
++    ck_calc ^= c;
++    return false;
++}
++
++bool AP_GPS_QUECTEL::read()
++{
++    if (port == nullptr) {
++        return false;
++    }
++    bool updated = false;
++
++    update_config();
++    flush_tx();
++
++    uint32_t n = MIN(port->available(), 2048U);
++    while (n-- > 0) {
++        const int16_t c = port->read();
++        if (c < 0) {
++            break;
++        }
++#if AP_GPS_DEBUG_LOGGING_ENABLED
++        const uint8_t b = uint8_t(c);
++        log_data(&b, 1);
++#endif
++        if (parse_byte(uint8_t(c))) {
++            updated = true;
++        }
++    }
++
++    // a GGA that never came must not hold back the position
++    if (pvt.valid && AP_HAL::millis() - pvt.arrival_ms > QUECTEL_GGA_WAIT_MS) {
++        if (commit_epoch(false)) {
++            updated = true;
++        }
++    }
++
++    if (!announced && have_version) {
++        announced = true;
++        QUECTEL_TEXT(MAV_SEVERITY_INFO, "GPS %u: %s %s %s",
++                      unsigned(state.instance+1), name(), fw_version, fw_date);
++    }
++    return updated;
++}
++
++bool AP_GPS_QUECTEL::is_healthy() const
++{
++    return last_pvt_ms != 0 && AP_HAL::millis() - last_pvt_ms < QUECTEL_HEALTH_TIMEOUT_MS;
++}
++
++void AP_GPS_QUECTEL::broadcast_configuration_failure_reason() const
++{
++    if (gps._auto_config == AP_GPS::GPS_AUTO_CONFIG_DISABLE) {
++        return;
++    }
++    if (config.failures != 0) {
++        QUECTEL_TEXT(MAV_SEVERITY_WARNING, "GPS %u: %s %u config command(s) failed",
++                      unsigned(state.instance+1), name(), unsigned(config.failures));
++    } else if (config.step < config_step_count) {
++        QUECTEL_TEXT(MAV_SEVERITY_INFO, "GPS %u: %s configuring", unsigned(state.instance+1), name());
++    }
++}
++
++#if HAL_LOGGING_ENABLED
++void AP_GPS_QUECTEL::Write_AP_Logger_Log_Startup_messages() const
++{
++    AP_GPS_Backend::Write_AP_Logger_Log_Startup_messages();
++    if (have_version) {
++        AP::logger().Write_MessageF("LG290P %u %s %s", unsigned(state.instance+1), fw_version, fw_date);
++    }
++}
++#endif
++
++/*
++  parse a decimal number into an integer scaled by 10^decimals, rounding
++  the first dropped digit. Avoids floating point so that coordinates keep
++  their full 1e-7 degree resolution.
++ */
++bool AP_GPS_QUECTEL::parse_scaled(const char *s, uint8_t decimals, int32_t &out)
++{
++    if (s == nullptr || *s == 0) {
++        return false;
++    }
++    bool neg = false;
++    if (*s == '-') {
++        neg = true;
++        s++;
++    } else if (*s == '+') {
++        s++;
++    }
++    int64_t v = 0;
++    bool any = false;
++    while (isdigit(*s)) {
++        v = v * 10 + (*s++ - '0');
++        if (v > 1000000000000LL) {
++            return false;
++        }
++        any = true;
++    }
++    uint8_t got = 0;
++    bool round_up = false;
++    if (*s == '.') {
++        s++;
++        while (isdigit(*s)) {
++            if (got < decimals) {
++                v = v * 10 + (*s - '0');
++                got++;
++            } else if (got == decimals) {
++                round_up = *s >= '5';
++                got++;
++            }
++            s++;
++            any = true;
++        }
++    }
++    if (!any || *s != 0) {
++        return false;
++    }
++    for (uint8_t i = got; i < decimals; i++) {
++        v *= 10;
++    }
++    if (round_up) {
++        v++;
++    }
++    if (neg) {
++        v = -v;
++    }
++    if (v > INT32_MAX || v < INT32_MIN) {
++        return false;
++    }
++    out = int32_t(v);
++    return true;
++}
++
++bool AP_GPS_QUECTEL::parse_float(const char *s, float &out)
++{
++    if (s == nullptr || *s == 0) {
++        return false;
++    }
++    char *end = nullptr;
++    const float v = strtof(s, &end);
++    if (end == s || *end != 0 || isnan(v) || isinf(v)) {
++        return false;
++    }
++    out = v;
++    return true;
++}
++
++#endif // AP_GPS_QUECTEL_ENABLED
+diff --git a/libraries/AP_GPS/AP_GPS_QUECTEL.h b/libraries/AP_GPS/AP_GPS_QUECTEL.h
+new file mode 100644
+index 0000000000..1b6f45a4af
+--- /dev/null
++++ b/libraries/AP_GPS/AP_GPS_QUECTEL.h
+@@ -0,0 +1,203 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++  Quectel LG290P (03) GNSS driver
++
++  The LG290P speaks NMEA 0183, a set of proprietary $PQTM commands and
++  RTCM3 (input for RTK corrections). There is no binary protocol. This
++  driver:
++
++   - identifies the receiver with the $PQTMVERNO query
++   - configures the message set and rate at start up (unless
++     GPS_AUTO_CONFIG is disabled)
++   - takes position/velocity/time from $PQTMPVT, the RTK quality
++     indicator and correction age from GGA, position accuracy estimates
++     from $PQTMEPE and speed accuracy from $PQTMVEL
++   - forwards RTCM3 corrections from the autopilot to the receiver
++   - optionally enables the receiver's PPS output pin (GPS_DRV_OPTIONS
++     bit 9), which is a hardware signal and needs its own wire to a
++     PPS-capable input on the autopilot; it cannot be read over the UART
++
++  Protocol reference: Quectel LG290P GNSS Protocol Specification V1.0.0
++ */
++#pragma once
++
++#include "AP_GPS_config.h"
++
++#if AP_GPS_QUECTEL_ENABLED
++
++#include <AP_Math/AP_Math.h>
++#include "AP_GPS.h"
++#include "GPS_Backend.h"
++#include <AP_HAL/utility/RingBuffer.h>
++
++class AP_GPS_QUECTEL : public AP_GPS_Backend
++{
++    friend class AP_GPS_QUECTEL_Test;
++
++public:
++    AP_GPS_QUECTEL(AP_GPS &_gps, AP_GPS::Params &_params, AP_GPS::GPS_State &_state, AP_HAL::UARTDriver *_port);
++
++    bool read() override;
++
++    // feed one byte to the detector. Returns true when the stream
++    // identifies an LG290P
++    static bool _detect(struct QUECTEL_detect_state &state, uint8_t data);
++
++    const char *name() const override { return "Quectel LG290P"; }
++
++    // RTCM3 corrections from the autopilot, queued for the UART
++    void inject_data(const uint8_t *data, uint16_t len) override;
++
++    AP_GPS::GPS_Status highest_supported_status(void) override { return AP_GPS::GPS_OK_FIX_3D_RTK_FIXED; }
++
++    bool is_configured(void) const override {
++        return gps._auto_config == AP_GPS::GPS_AUTO_CONFIG_DISABLE || config.step >= config_step_count;
++    }
++
++    bool is_healthy(void) const override;
++
++    bool get_lag(float &lag_sec) const override { lag_sec = 0.15f; return true; }
++
++    void broadcast_configuration_failure_reason(void) const override;
++
++#if HAL_LOGGING_ENABLED
++    void Write_AP_Logger_Log_Startup_messages() const override;
++#endif
++
++    // the command sent to the receiver at each configuration step
++    // (without $, checksum and line ending), or nullptr past the end
++    static const char *config_command(uint8_t step, char *buf, uint8_t buflen, uint16_t rate_ms,
++                                       bool pps_enable = false);
++
++private:
++    // one parsed sentence, with fields split in place
++    static constexpr uint8_t MAX_FIELDS = 24;
++    static constexpr uint16_t LINE_LEN = 192;
++
++    // number of steps in the configuration sequence
++    static constexpr uint8_t config_step_count = 14;
++
++    static constexpr uint32_t CONFIG_TIMEOUT_MS = 300;
++    static constexpr uint8_t CONFIG_MAX_TRIES = 5;
++
++    // bytes queued for the UART, commands and RTCM3 alike so that
++    // messages are never interleaved
++    ByteBuffer tx_buf{2048};
++
++    // line parser
++    char line[LINE_LEN] {};
++    uint16_t line_len = 0;
++    bool in_line = false;
++    uint8_t ck_calc = 0;
++    bool in_checksum = false;
++    uint8_t ck_digits = 0;
++    uint8_t ck_recv = 0;
++
++    bool parse_byte(uint8_t c);
++    bool handle_sentence(char *s, uint16_t len);
++
++    // sentence handlers, f[0] is the sentence name
++    bool handle_pvt(char *f[], uint8_t n, uint16_t sentence_len);
++    bool handle_gga(char *f[], uint8_t n);
++    void handle_epe(char *f[], uint8_t n);
++    void handle_vel(char *f[], uint8_t n);
++    void handle_version(char *f[], uint8_t n);
++    void handle_command_reply(char *f[], uint8_t n);
++
++    // number parsing helpers, all return false on an empty/invalid field
++    static bool parse_scaled(const char *s, uint8_t decimals, int32_t &out);
++    static bool parse_float(const char *s, float &out);
++
++    // one navigation epoch assembled from PVT and GGA
++    struct {
++        bool valid;
++        int32_t time_ms;       // hhmmss.sss as integer, epoch key
++        uint32_t date_ddmmyy;
++        uint32_t tow_ms;
++        uint8_t fix_type;
++        uint8_t num_sv;
++        bool have_pos;
++        int32_t lat, lng, alt_cm;
++        bool have_sep;
++        float sep_m;
++        bool have_vel;
++        Vector3f vel_ned;
++        uint16_t hdop_cm, vdop_cm;
++        uint32_t arrival_ms;
++        uint16_t length;       // PQTMPVT sentence length, for UART timestamp
++    } pvt {};
++
++    struct {
++        bool valid;
++        int32_t time_ms;
++        uint8_t quality;
++        bool have_diff_age;
++        float diff_age_s;
++    } gga {};
++
++    struct {
++        bool valid;
++        uint32_t last_ms;
++        float horizontal, vertical;
++    } epe {};
++
++    struct {
++        bool valid;
++        uint32_t last_ms;
++        float speed_acc;
++    } vel {};
++
++    // commit the current epoch to the frontend state
++    bool commit_epoch(bool have_quality);
++    static AP_GPS::GPS_Status status_from(uint8_t fix_type, bool have_quality, uint8_t quality);
++    static void set_auto_config_for_test(AP_GPS &g, int8_t v) { g._auto_config.set(v); }
++
++    // configuration state machine
++    struct {
++        uint8_t step;
++        uint8_t tries;
++        uint8_t failures;
++        bool sent;
++        uint32_t sent_ms;
++        uint32_t resume_ms;    // hold off until this time (after a reset)
++        char pending[24];      // command name we expect a reply from
++    } config {};
++
++    void update_config();
++    void config_reply(bool ok);
++    bool send_command(const char *cmd);
++    // steps of the receiver-mode switch sequence to rover (mode 1), 0 when not switching
++    uint8_t switch_step = 0;
++
++    // write as much of tx_buf as the UART will take
++    void flush_tx();
++
++    // receiver identification
++    char fw_version[24] {};
++    char fw_date[12] {};
++    bool have_version = false;
++
++    uint32_t last_pvt_ms = 0;
++    uint8_t rcvr_mode = 0;         // 0 unknown, 1 rover, 2 base
++    bool announced = false;
++};
++
++// sent while probing baud rates so that the receiver announces itself
++// even when it is not streaming NMEA
++#define QUECTEL_DETECT_SETUP "$PQTMVERNO*58\r\n"
++
++#endif // AP_GPS_QUECTEL_ENABLED
+diff --git a/libraries/AP_GPS/AP_GPS_config.h b/libraries/AP_GPS/AP_GPS_config.h
+index 06f6071263..fcd8935f93 100644
+--- a/libraries/AP_GPS/AP_GPS_config.h
++++ b/libraries/AP_GPS/AP_GPS_config.h
+@@ -77,6 +77,10 @@
+   #define AP_GPS_NOVA_ENABLED AP_GPS_BACKEND_DEFAULT_ENABLED
+ #endif
+ 
++#ifndef AP_GPS_QUECTEL_ENABLED
++  #define AP_GPS_QUECTEL_ENABLED AP_GPS_BACKEND_DEFAULT_ENABLED
++#endif
++
+ #ifndef AP_GPS_SBF_ENABLED
+   #define AP_GPS_SBF_ENABLED AP_GPS_BACKEND_DEFAULT_ENABLED
+ #endif
+diff --git a/libraries/AP_GPS/GPS_detect_state.h b/libraries/AP_GPS/GPS_detect_state.h
+index bdc5d34e05..b3de90af22 100644
+--- a/libraries/AP_GPS/GPS_detect_state.h
++++ b/libraries/AP_GPS/GPS_detect_state.h
+@@ -34,6 +34,14 @@ struct NMEA_detect_state {
+ };
+ #endif
+ 
++#if AP_GPS_QUECTEL_ENABLED
++struct QUECTEL_detect_state {
++    char buf[24];
++    uint8_t len;
++    bool active;
++};
++#endif
++
+ #if AP_GPS_SIRF_ENABLED
+ struct SIRF_detect_state {
+     uint16_t checksum;
+diff --git a/libraries/AP_GPS/tests/test_gps_quectel.cpp b/libraries/AP_GPS/tests/test_gps_quectel.cpp
+new file mode 100644
+index 0000000000..d53beaf964
+--- /dev/null
++++ b/libraries/AP_GPS/tests/test_gps_quectel.cpp
+@@ -0,0 +1,486 @@
++#include <AP_gtest.h>
++
++#include <AP_GPS/AP_GPS.h>
++#include <AP_GPS/AP_GPS_QUECTEL.h>
++
++#include <string>
++#include <vector>
++
++const AP_HAL::HAL &hal = AP_HAL::get_HAL();
++
++// build a checksummed NMEA sentence from the body between $ and *
++static std::string sentence(const std::string &body)
++{
++    uint8_t ck = 0;
++    for (char c : body) {
++        ck ^= uint8_t(c);
++    }
++    char tail[8];
++    snprintf(tail, sizeof(tail), "*%02X\r\n", unsigned(ck));
++    return "$" + body + tail;
++}
++
++// AP_GPS is a singleton, all tests share one
++static AP_GPS &test_gps()
++{
++    static AP_GPS gps;
++    return gps;
++}
++
++class AP_GPS_QUECTEL_Test
++{
++public:
++    static bool parse_scaled(const char *s, uint8_t dec, int32_t &out) {
++        return AP_GPS_QUECTEL::parse_scaled(s, dec, out);
++    }
++
++    // feed a stream into a backend without a UART, return true if any
++    // sentence updated the state
++    static bool feed(AP_GPS_QUECTEL &b, const std::string &data) {
++        bool updated = false;
++        for (char c : data) {
++            updated |= b.parse_byte(uint8_t(c));
++        }
++        return updated;
++    }
++
++    static void set_auto_config(AP_GPS &gps, int8_t v) {
++        AP_GPS_QUECTEL::set_auto_config_for_test(gps, v);
++    }
++};
++
++
++// a UART that records what the driver writes and replays what the
++// test queues, with a limited transmit buffer like a real port
++class FakeUART : public AP_HAL::UARTDriver
++{
++public:
++    std::string tx;
++    std::string rx;
++    uint32_t tx_room = 1024;   // bytes accepted per call to service()
++
++    // free the transmit buffer, as the hardware would between calls
++    void service() { tx_room = 1024; }
++
++    bool is_initialized() override { return true; }
++    bool tx_pending() override { return false; }
++    uint32_t txspace() override { return tx_room; }
++    void _begin(uint32_t, uint16_t, uint16_t) override {}
++    size_t _write(const uint8_t *buffer, size_t size) override {
++        const size_t n = MIN(size, size_t(tx_room));
++        tx.append((const char *)buffer, n);
++        tx_room -= n;
++        return n;
++    }
++    ssize_t _read(uint8_t *buffer, uint16_t count) override {
++        const size_t n = MIN(size_t(count), rx.size());
++        memcpy(buffer, rx.data(), n);
++        rx.erase(0, n);
++        return n;
++    }
++    void _end() override {}
++    void _flush() override {}
++    uint32_t _available() override { return rx.size(); }
++    bool _discard_input() override { rx.clear(); return true; }
++};
++
++// commands ($P...*CK\r\n) found in what the driver wrote, checksums verified
++static std::vector<std::string> commands_in(const std::string &tx)
++{
++    std::vector<std::string> ret;
++    size_t pos = 0;
++    while ((pos = tx.find("$P", pos)) != std::string::npos) {
++        const size_t star = tx.find('*', pos);
++        if (star == std::string::npos || star + 4 > tx.size()) {
++            break;
++        }
++        uint8_t ck = 0;
++        for (size_t i = pos + 1; i < star; i++) {
++            ck ^= uint8_t(tx[i]);
++        }
++        char want[8];
++        snprintf(want, sizeof(want), "%02X\r\n", unsigned(ck));
++        if (tx.compare(star + 1, 4, want) == 0) {
++            ret.push_back(tx.substr(pos + 1, star - pos - 1));
++        }
++        pos = star;
++    }
++    return ret;
++}
++
++// what a LG290P answers to a command
++static std::string reply_to(const std::string &cmd, int mode)
++{
++    if (cmd == "PQTMVERNO") {
++        return sentence("PQTMVERNO,LG290P03AANR01A03S,2024/04/30,10:53:07");
++    }
++    if (cmd == "PQTMCFGRCVRMODE,R") {
++        return sentence("PQTMCFGRCVRMODE,OK," + std::to_string(mode));
++    }
++    if (cmd == "PQTMSRR") {
++        return "";
++    }
++    return sentence(cmd.substr(0, cmd.find(',')) + ",OK");
++}
++
++// run the driver against the fake receiver until it is configured
++static std::vector<std::string> configure(AP_GPS_QUECTEL &b, FakeUART &uart, int mode, int rounds = 60)
++{
++    std::vector<std::string> seen;
++    size_t handled = 0;
++    for (int i = 0; i < rounds && !b.is_configured(); i++) {
++        uart.service();
++        b.read();
++        const auto cmds = commands_in(uart.tx);
++        for (; handled < cmds.size(); handled++) {
++            seen.push_back(cmds[handled]);
++            uart.rx += reply_to(cmds[handled], mode);
++        }
++    }
++    return seen;
++}
++
++TEST(AP_GPS_QUECTEL, parse_scaled)
++{
++    int32_t v;
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::parse_scaled("31.12738291", 7, v));
++    ASSERT_EQ(311273829, v);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::parse_scaled("-117.26372910", 7, v));
++    ASSERT_EQ(-1172637291, v);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::parse_scaled("34.212", 2, v));
++    ASSERT_EQ(3421, v);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::parse_scaled("083737.000", 3, v));
++    ASSERT_EQ(83737000, v);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::parse_scaled("31075000", 0, v));
++    ASSERT_EQ(31075000, v);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::parse_scaled("7", 3, v));
++    ASSERT_EQ(7000, v);
++    ASSERT_FALSE(AP_GPS_QUECTEL_Test::parse_scaled("", 2, v));
++    ASSERT_FALSE(AP_GPS_QUECTEL_Test::parse_scaled("1.2x", 2, v));
++    ASSERT_FALSE(AP_GPS_QUECTEL_Test::parse_scaled("99999999999", 2, v));
++}
++
++TEST(AP_GPS_QUECTEL, detect)
++{
++    const char *good[] = {
++        "$PQTMVERNO,LG290P03AANR01A03S,2024/04/30,10:53:07*18\r\n",
++        "$PQTMVER,1,MODULE,LG290P03AANR01A03S,2024/04/30,10:53:07*32\r\n",
++        // garbage first, receiver mid-stream
++        "\xff\x01$GNGGA,1,2,3*00\r\n$PQTMVERNO,LG290P03AANR01A03S,2024/04/30,10:53:07*18\r\n",
++    };
++    for (const char *s : good) {
++        QUECTEL_detect_state st {};
++        bool found = false;
++        for (const char *p = s; *p; p++) {
++            found |= AP_GPS_QUECTEL::_detect(st, uint8_t(*p));
++        }
++        ASSERT_TRUE(found) << s;
++    }
++
++    const char *bad[] = {
++        "$GNGGA,083737.00,3107.7,N,11726.4,E,1,09,2.16,34.2,M,5.2,M,,*4D\r\n",
++        "$PQTMVERNO,LG580P03AANR01A03S,2024/04/30,10:53:07*18\r\n",
++        "$PQTMVERNO,ERROR,1*00\r\n",
++        "$PQTMVERNO",
++    };
++    for (const char *s : bad) {
++        QUECTEL_detect_state st {};
++        bool found = false;
++        for (const char *p = s; *p; p++) {
++            found |= AP_GPS_QUECTEL::_detect(st, uint8_t(*p));
++        }
++        ASSERT_FALSE(found) << s;
++    }
++}
++
++TEST(AP_GPS_QUECTEL, config_commands)
++{
++    char buf[40];
++    ASSERT_STREQ("PQTMVERNO", AP_GPS_QUECTEL::config_command(0, buf, sizeof(buf), 200));
++    ASSERT_STREQ("PQTMCFGFIXRATE,W,200", AP_GPS_QUECTEL::config_command(2, buf, sizeof(buf), 200));
++    // 50ms/20Hz, the top of GPS_RATE_MS' own range, passes through unclamped
++    ASSERT_STREQ("PQTMCFGFIXRATE,W,50", AP_GPS_QUECTEL::config_command(2, buf, sizeof(buf), 50));
++    // faster than GPS_RATE_MS allows is clamped
++    ASSERT_STREQ("PQTMCFGFIXRATE,W,50", AP_GPS_QUECTEL::config_command(2, buf, sizeof(buf), 10));
++
++    // the sequence ends, and every command is short enough to send
++    uint8_t n = 0;
++    while (const char *c = AP_GPS_QUECTEL::config_command(n, buf, sizeof(buf), 200)) {
++        ASSERT_LT(strlen(c), 60u);
++        n++;
++    }
++    ASSERT_EQ(14, n);
++
++    // RTK auto/absolute mode and PQTMVEL with <MsgVer>=1
++    ASSERT_STREQ("PQTMCFGRTK,W,1,1", AP_GPS_QUECTEL::config_command(11, buf, sizeof(buf), 200));
++    ASSERT_STREQ("PQTMCFGMSGRATE,W,PQTMVEL,1,1", AP_GPS_QUECTEL::config_command(12, buf, sizeof(buf), 200));
++
++    // PPS is off unless the driver option asks for it
++    ASSERT_STREQ("PQTMCFGPPS,W,1,0", AP_GPS_QUECTEL::config_command(13, buf, sizeof(buf), 200));
++    ASSERT_STREQ("PQTMCFGPPS,W,1,1,100,1,1,0", AP_GPS_QUECTEL::config_command(13, buf, sizeof(buf), 200, true));
++
++    // the identity query in the baud probe blob carries the checksum
++    // given in the protocol specification
++    ASSERT_STREQ("$PQTMVERNO*58\r\n", QUECTEL_DETECT_SETUP);
++}
++
++TEST(AP_GPS_QUECTEL, epoch)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    AP_GPS_QUECTEL b(gps, params, state, nullptr);
++
++    const std::string gga = sentence("GNGGA,083737.000,3107.63,N,11715.82,E,4,09,2.16,34.2,M,5.2,M,1.2,0000");
++    const std::string pvt = sentence("PQTMPVT,1,31075000,20221225,083737.000,,3,09,18,31.12738291,117.26372910,34.212,5.267,3.212,2.928,0.238,4.346,34.12,2.16,4.38");
++    const std::string epe = sentence("PQTMEPE,2,0.010,0.012,0.020,0.016,0.026");
++    const std::string vel = sentence("PQTMVEL,1,083737.000,3.212,2.928,0.238,4.346,4.353,34.12,0.030,0.025,1.50");
++
++    // EPE and VEL first so the epoch picks them up, then PVT and GGA in either order
++    AP_GPS_QUECTEL_Test::feed(b, epe);
++    AP_GPS_QUECTEL_Test::feed(b, vel);
++    ASSERT_FALSE(AP_GPS_QUECTEL_Test::feed(b, pvt));
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::feed(b, gga));
++
++    ASSERT_EQ(AP_GPS::GPS_OK_FIX_3D_RTK_FIXED, state.status);
++    ASSERT_EQ(311273829, state.location.lat);
++    ASSERT_EQ(1172637291, state.location.lng);
++    ASSERT_EQ(3421, state.location.alt);
++    ASSERT_EQ(9, state.num_sats);
++    ASSERT_EQ(216, state.hdop);
++    ASSERT_FLOAT_EQ(3.212f, state.velocity.x);
++    ASSERT_FLOAT_EQ(2.928f, state.velocity.y);
++    ASSERT_FLOAT_EQ(0.238f, state.velocity.z);
++    ASSERT_TRUE(state.have_vertical_velocity);
++    ASSERT_TRUE(state.have_horizontal_accuracy);
++    ASSERT_FLOAT_EQ(0.016f, state.horizontal_accuracy);
++    ASSERT_FLOAT_EQ(0.020f, state.vertical_accuracy);
++    ASSERT_TRUE(state.have_speed_accuracy);
++    ASSERT_FLOAT_EQ(0.025f, state.speed_accuracy);
++    ASSERT_EQ(31075000u, state.time_week_ms);
++    ASSERT_EQ(1200u, state.rtk_age_ms);
++    ASSERT_EQ(31075000u, b.get_last_itow_ms());
++    ASSERT_TRUE(state.corrected_timestamp_updated);
++    ASSERT_FLOAT_EQ(-5.267f, state.undulation);
++
++    // GGA ahead of PVT, quality 5 is RTK float
++    const std::string gga2 = sentence("GNGGA,083738.000,3107.63,N,11715.82,E,5,09,2.16,34.2,M,5.2,M,0.8,0000");
++    const std::string pvt2 = sentence("PQTMPVT,1,31076000,20221225,083738.000,,3,09,18,31.12738291,117.26372910,34.212,5.267,3.212,2.928,0.238,4.346,34.12,2.16,4.38");
++    ASSERT_FALSE(AP_GPS_QUECTEL_Test::feed(b, gga2));
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::feed(b, pvt2));
++    ASSERT_EQ(AP_GPS::GPS_OK_FIX_3D_RTK_FLOAT, state.status);
++    ASSERT_EQ(800u, state.rtk_age_ms);
++
++    // 2D fix must not be promoted to 3D RTK even if GGA quality is non-zero
++    const std::string gga2d = sentence("GNGGA,083739.000,3107.63,N,11715.82,E,4,04,2.16,34.2,M,5.2,M,1.0,0000");
++    const std::string pvt2d = sentence("PQTMPVT,1,31077000,20221225,083739.000,,2,04,18,31.12738291,117.26372910,34.212,5.267,,,,,,2.16,4.38");
++    AP_GPS_QUECTEL_Test::feed(b, gga2d);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::feed(b, pvt2d));
++    ASSERT_EQ(AP_GPS::GPS_OK_FIX_2D, state.status);
++
++    // a corrupted checksum is ignored
++    std::string bad = sentence("GNGGA,083740.000,3107.63,N,11715.82,E,1,09,2.16,34.2,M,5.2,M,1.0,0000");
++    bad[bad.size() - 4] ^= 1;
++    ASSERT_FALSE(AP_GPS_QUECTEL_Test::feed(b, bad));
++
++    // no fix: empty position fields clear stale velocity/accuracy/rtk age
++    const std::string nofix = sentence("PQTMPVT,1,1000,20221225,163355.000,,0,00,,,,,,,,,,,99.99,99.99");
++    const std::string nogga = sentence("GNGGA,163355.000,,,,,0,00,99.99,,,,,,");
++    AP_GPS_QUECTEL_Test::feed(b, nofix);
++    ASSERT_TRUE(AP_GPS_QUECTEL_Test::feed(b, nogga));
++    ASSERT_EQ(AP_GPS::NO_FIX, state.status);
++    ASSERT_EQ(0, state.num_sats);
++    ASSERT_FALSE(state.have_vertical_velocity);
++    ASSERT_FALSE(state.have_horizontal_accuracy);
++    ASSERT_FALSE(state.have_vertical_accuracy);
++    ASSERT_FALSE(state.have_speed_accuracy);
++    ASSERT_EQ(0u, state.rtk_age_ms);
++}
++
++TEST(AP_GPS_QUECTEL, configuration)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++
++    const auto seen = configure(b, uart, 1);
++    ASSERT_TRUE(b.is_configured());
++
++    // every step sent exactly once, in order, with a valid checksum
++    ASSERT_EQ(14u, seen.size());
++    ASSERT_STREQ("PQTMVERNO", seen[0].c_str());
++    ASSERT_STREQ("PQTMCFGRCVRMODE,R", seen[1].c_str());
++    // unset params.rate_ms (0) falls back to GPS_MAX_RATE_MS (200ms)
++    ASSERT_STREQ("PQTMCFGFIXRATE,W,200", seen[2].c_str());
++    ASSERT_STREQ("PQTMCFGMSGRATE,W,GGA,1", seen[3].c_str());
++    ASSERT_STREQ("PQTMCFGMSGRATE,W,PQTMPVT,1,1", seen[4].c_str());
++    ASSERT_STREQ("PQTMCFGRTK,W,1,1", seen[11].c_str());
++    ASSERT_STREQ("PQTMCFGMSGRATE,W,PQTMVEL,1,1", seen[12].c_str());
++    // no GPS_DRV_OPTIONS bit set, PPS stays off
++    ASSERT_STREQ("PQTMCFGPPS,W,1,0", seen[13].c_str());
++
++    // nothing is saved to flash on a normal start
++    ASSERT_TRUE(uart.tx.find("SAVEPAR") == std::string::npos);
++    ASSERT_TRUE(uart.tx.find("SRR") == std::string::npos);
++}
++
++TEST(AP_GPS_QUECTEL, auto_config_disabled)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS_QUECTEL_Test::set_auto_config(gps, 0);
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++
++    ASSERT_TRUE(b.is_configured());
++    uart.rx = sentence("PQTMPVT,1,31075000,20221225,083737.000,,3,09,18,31.12738291,117.26372910,34.212,5.267,3.212,2.928,0.238,4.346,34.12,2.16,4.38")
++            + sentence("GNGGA,083737.000,3107.63,N,11715.82,E,4,09,2.16,34.2,M,5.2,M,1.0,0000");
++    uart.service();
++    ASSERT_TRUE(b.read());
++    ASSERT_TRUE(uart.tx.empty());
++
++    AP_GPS_QUECTEL_Test::set_auto_config(gps, 1);
++}
++
++TEST(AP_GPS_QUECTEL, configuration_error_reply_moves_on)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++
++    // a receiver that refuses the fix rate must not stall the rest
++    size_t handled = 0;
++    std::vector<std::string> seen;
++    for (int i = 0; i < 60 && !b.is_configured(); i++) {
++        uart.service();
++        b.read();
++        const auto cmds = commands_in(uart.tx);
++        for (; handled < cmds.size(); handled++) {
++            seen.push_back(cmds[handled]);
++            if (cmds[handled].rfind("PQTMCFGFIXRATE", 0) == 0) {
++                uart.rx += sentence("PQTMCFGFIXRATE,ERROR,3");
++            } else {
++                uart.rx += reply_to(cmds[handled], 1);
++            }
++        }
++    }
++    ASSERT_TRUE(b.is_configured());
++    ASSERT_EQ(14u, seen.size());
++}
++
++TEST(AP_GPS_QUECTEL, base_mode_is_switched_to_rover)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++
++    // stop once the reset has been sent: the receiver is then rebooting
++    size_t handled = 0;
++    std::vector<std::string> seen;
++    for (int i = 0; i < 30; i++) {
++        if (!seen.empty() && seen.back() == "PQTMSRR") {
++            break;
++        }
++        uart.service();
++        b.read();
++        const auto cmds = commands_in(uart.tx);
++        for (; handled < cmds.size(); handled++) {
++            seen.push_back(cmds[handled]);
++            uart.rx += reply_to(cmds[handled], 2);
++        }
++    }
++    ASSERT_TRUE(seen.size() >= 5);
++    ASSERT_STREQ("PQTMCFGRCVRMODE,R", seen[1].c_str());
++    ASSERT_STREQ("PQTMCFGRCVRMODE,W,1", seen[2].c_str());
++    ASSERT_STREQ("PQTMSAVEPAR", seen[3].c_str());
++    ASSERT_STREQ("PQTMSRR", seen[4].c_str());
++    ASSERT_FALSE(b.is_configured());
++}
++
++TEST(AP_GPS_QUECTEL, rtcm_is_forwarded_whole_and_in_order)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++    configure(b, uart, 1);
++    uart.tx.clear();
++
++    // two messages of 700 bytes, each starting with the RTCM3 preamble
++    std::string m1(700, char(0x11)), m2(700, char(0x22));
++    m1[0] = m2[0] = char(0xD3);
++
++    // the UART takes only 256 bytes at a time
++    uart.tx_room = 256;
++    b.inject_data((const uint8_t *)m1.data(), m1.size());
++    b.inject_data((const uint8_t *)m2.data(), m2.size());
++    for (int i = 0; i < 20; i++) {
++        uart.tx_room = 256;
++        b.read();
++    }
++    ASSERT_EQ(m1 + m2, uart.tx);
++}
++
++TEST(AP_GPS_QUECTEL, rtcm_never_lands_inside_a_command)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++
++    // RTCM arrives while the configuration is running
++    std::string m(300, char(0x33));
++    m[0] = char(0xD3);
++    b.inject_data((const uint8_t *)m.data(), m.size());
++    size_t handled = 0;
++    for (int i = 0; i < 80 && !b.is_configured(); i++) {
++        uart.service();
++        b.read();
++        if (i == 3) {
++            b.inject_data((const uint8_t *)m.data(), m.size());
++        }
++        const auto cmds = commands_in(uart.tx);
++        for (; handled < cmds.size(); handled++) {
++            uart.rx += reply_to(cmds[handled], 1);
++        }
++    }
++    ASSERT_TRUE(b.is_configured());
++    // every command parsed intact (14), and both RTCM messages are whole
++    ASSERT_EQ(14u, commands_in(uart.tx).size());
++    size_t count = 0, pos = 0;
++    while ((pos = uart.tx.find(m, pos)) != std::string::npos) {
++        count++;
++        pos += m.size();
++    }
++    ASSERT_EQ(2u, count);
++}
++
++TEST(AP_GPS_QUECTEL, startup_banner_restarts_configuration)
++{
++    AP_GPS &gps = test_gps();
++    AP_GPS::Params params {};
++    AP_GPS::GPS_State state {};
++    FakeUART uart;
++    AP_GPS_QUECTEL b(gps, params, state, &uart);
++    configure(b, uart, 1);
++    ASSERT_TRUE(b.is_configured());
++
++    // the receiver rebooted underneath us: its settings are gone
++    uart.rx += sentence("PQTMVER,1,MODULE,LG290P03AANR01A03S,2024/04/30,10:53:07");
++    uart.service();
++    b.read();
++    ASSERT_FALSE(b.is_configured());
++    configure(b, uart, 1);
++    ASSERT_TRUE(b.is_configured());
++}
++
++AP_GTEST_MAIN()
+diff --git a/libraries/AP_HAL/UARTDriver.h b/libraries/AP_HAL/UARTDriver.h
+index ce7d8b86d4..f218f97c82 100644
+--- a/libraries/AP_HAL/UARTDriver.h
++++ b/libraries/AP_HAL/UARTDriver.h
+@@ -238,8 +238,8 @@ public:
+ 
+ protected:
+     // key for a locked port
+-    uint32_t lock_write_key;
+-    uint32_t lock_read_key;
++    uint32_t lock_write_key {};
++    uint32_t lock_read_key {};
+ 
+     uint8_t parity;
+ 
+@@ -285,11 +285,11 @@ protected:
+ #endif
+ 
+     // option bits for port
+-    uint16_t _last_options;
++    uint16_t _last_options {};
+ 
+ private:
+ 
+ #if AP_UART_MONITOR_ENABLED
+-    ByteBuffer *_monitor_read_buffer;
++    ByteBuffer *_monitor_read_buffer {};
+ #endif
+ };
+-- 
+2.54.0
+
