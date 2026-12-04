@@ -4,7 +4,7 @@
 
 [Quectel LG290P (03)](https://www.quectel.com/product/gnss-lg290p/) quad-band (L1/L2/L5/E6) multi-constellation RTK GNSS alıcısı için geliştirilmiş yerel (native) **ArduPilot (`AP_GPS`)** sürücüsüdür (`GPS_TYPE = 27`, `QuectelLG290P`).
 
-> **Hedef ArduPilot Sürümü:** `ArduPilot 4.7` (`ArduPilot-4.7` dalı, commit `c5e82156b0` tabanlı)  
+> **Hedef ArduPilot Sürümü:** `ArduPilot 4.7` (`ArduPilot-4.7` dalı / `Copter-4.7.3` ve `Plane-4.7.3` stable, commit `7881f7523e` tabanlı)  
 > **Protokol Referansı:** *Quectel LG290P GNSS Protocol Specification V1.0.0*
 
 ---

@@ -4,7 +4,7 @@
 
 A native **ArduPilot (`AP_GPS`)** backend driver (`GPS_TYPE = 27`, `QuectelLG290P`) for the [Quectel LG290P (03)](https://www.quectel.com/product/gnss-lg290p/) quad-band (L1/L2/L5/E6) multi-constellation RTK GNSS receiver.
 
-> **Target ArduPilot Version:** `ArduPilot 4.7` (`ArduPilot-4.7` branch, based on commit `c5e82156b0`)  
+> **Target ArduPilot Version:** `ArduPilot 4.7` (`ArduPilot-4.7` branch / `Copter-4.7.3` & `Plane-4.7.3` stable, commit `7881f7523e`)  
 > **Protocol Reference:** *Quectel LG290P GNSS Protocol Specification V1.0.0*
 
 ---

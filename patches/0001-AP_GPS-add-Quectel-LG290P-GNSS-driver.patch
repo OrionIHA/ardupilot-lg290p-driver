@@ -1,4 +1,4 @@
-From 08af81a659598e25b601ae8719bdab378de8745c Mon Sep 17 00:00:00 2001
+From 3ac70693ec977ce326d5b77a5213887e4cd46ddb Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Arda=20Ye=C5=9Fil?= <aryesil04@gmail.com>
 Date: Fri, 4 Dec 2026 15:02:05 +0300
 Subject: [PATCH] AP_GPS: add Quectel LG290P GNSS driver
@@ -20,10 +20,10 @@ Subject: [PATCH] AP_GPS: add Quectel LG290P GNSS driver
  create mode 100644 libraries/AP_GPS/tests/test_gps_quectel.cpp
 
 diff --git a/Tools/scripts/build_options.py b/Tools/scripts/build_options.py
-index 0b4bcb0f4b..6bc4d4181c 100644
+index bb0a264bee..2844d07850 100644
 --- a/Tools/scripts/build_options.py
 +++ b/Tools/scripts/build_options.py
-@@ -462,6 +462,7 @@ BUILD_OPTIONS = [
+@@ -463,6 +463,7 @@ BUILD_OPTIONS = [
      Feature('GPS Drivers', 'GSOF', 'AP_GPS_GSOF_ENABLED', 'Enable GSOF GPS', 0, None),
      Feature('GPS Drivers', 'NMEA_GPS', 'AP_GPS_NMEA_ENABLED', 'Enable NMEA GPS', 0, None),
      Feature('GPS Drivers', 'NMEA_UNICORE', 'AP_GPS_NMEA_UNICORE_ENABLED', 'Enable NMEA Unicore GPS', 0, "NMEA_GPS"),
@@ -32,7 +32,7 @@ index 0b4bcb0f4b..6bc4d4181c 100644
      Feature('GPS Drivers', 'NOVA', 'AP_GPS_NOVA_ENABLED', 'Enable NOVA GPS', 0, None),
      Feature('GPS Drivers', 'SBF', 'AP_GPS_SBF_ENABLED', 'Enable SBF GPS', 0, None),
 diff --git a/libraries/AP_GPS/AP_GPS.cpp b/libraries/AP_GPS/AP_GPS.cpp
-index f5e50a2ac1..beedb7f5fa 100644
+index 18132eaf17..4eb852f3c4 100644
 --- a/libraries/AP_GPS/AP_GPS.cpp
 +++ b/libraries/AP_GPS/AP_GPS.cpp
 @@ -33,6 +33,7 @@
@@ -96,7 +96,7 @@ index f5e50a2ac1..beedb7f5fa 100644
          if ((type == GPS_TYPE_NMEA ||
                      type == GPS_TYPE_HEMI ||
 diff --git a/libraries/AP_GPS/AP_GPS.h b/libraries/AP_GPS/AP_GPS.h
-index e8aab3a094..1624bfd0c4 100644
+index a91e094b64..7ee4140e5d 100644
 --- a/libraries/AP_GPS/AP_GPS.h
 +++ b/libraries/AP_GPS/AP_GPS.h
 @@ -55,6 +55,7 @@ class AP_GPS
@@ -107,7 +107,7 @@ index e8aab3a094..1624bfd0c4 100644
      friend class AP_GPS_NOVA;
      friend class AP_GPS_PX4;
      friend class AP_GPS_SBF;
-@@ -109,6 +110,7 @@ public:
+@@ -110,6 +111,7 @@ public:
          GPS_TYPE_UNICORE_NMEA = 24,
          GPS_TYPE_UNICORE_MOVINGBASE_NMEA = 25,
          GPS_TYPE_SBF_DUAL_ANTENNA = 26,
@@ -115,7 +115,7 @@ index e8aab3a094..1624bfd0c4 100644
  #if AP_SIM_GPS_ENABLED
          GPS_TYPE_SITL = 100,
  #endif
-@@ -632,7 +634,8 @@ protected:
+@@ -633,7 +635,8 @@ protected:
          GPSL5HealthOverride = (1U << 5),
          AlwaysRTCMDecode = (1U << 6),
          DisableRTCMDecode = (1U << 7),
@@ -125,7 +125,7 @@ index e8aab3a094..1624bfd0c4 100644
      };
  
      // check if an option is set
-@@ -693,6 +696,9 @@ private:
+@@ -694,6 +697,9 @@ private:
  #if AP_GPS_SIRF_ENABLED
          struct SIRF_detect_state sirf_detect_state;
  #endif
@@ -1692,10 +1692,10 @@ index 0000000000..d53beaf964
 +
 +AP_GTEST_MAIN()
 diff --git a/libraries/AP_HAL/UARTDriver.h b/libraries/AP_HAL/UARTDriver.h
-index ce7d8b86d4..f218f97c82 100644
+index 4fabe1a7b2..8dc6d2d7a5 100644
 --- a/libraries/AP_HAL/UARTDriver.h
 +++ b/libraries/AP_HAL/UARTDriver.h
-@@ -238,8 +238,8 @@ public:
+@@ -249,8 +249,8 @@ public:
  
  protected:
      // key for a locked port
@@ -1705,8 +1705,8 @@ index ce7d8b86d4..f218f97c82 100644
 +    uint32_t lock_read_key {};
  
      uint8_t parity;
- 
-@@ -285,11 +285,11 @@ protected:
+     uint8_t _stop_bits = 1;
+@@ -304,11 +304,11 @@ protected:
  #endif
  
      // option bits for port
